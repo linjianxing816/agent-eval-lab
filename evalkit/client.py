@@ -274,13 +274,16 @@ class DeepSeekClient:
         payload = {
             "model": self._settings.model,
             "messages": messages,
-            "tools": tools,
-            "tool_choice": "auto",
             "temperature": 0,
             "max_tokens": self._max_tokens,
             # 原始 HTTP 请求里这个参数直接放 body 顶层（SDK 里才叫 extra_body）
             "thinking": {"type": "enabled" if self._thinking else "disabled"},
         }
+        # 纯问答（RAG 闭卷）不传工具。**不能传 null**：上游要求 tools 是数组或干脆不出现，
+        # 传 null 会被拒。已有调用方都传非空列表，这条分支不影响它们。
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
         headers = {"Authorization": "Bearer " + self._settings.api_key, "Content-Type": "application/json"}
         started = time.perf_counter()
         try:
