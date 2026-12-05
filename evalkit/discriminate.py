@@ -31,7 +31,8 @@ from typing import Any
 from evalkit.agent.loop import run_task
 from evalkit.agent.full import FULL_AGENT, SYSTEM_PROMPT
 from evalkit.client import ChatError, ModelClient
-from evalkit.env.sandbox import Sandbox
+from evalkit.env.sandbox import Sandbox  # noqa: F401 —— 老的测试/脚本会从这里取，别删
+from evalkit.inject import FaultySandbox, classify_recovery, find_first_failed_step
 from evalkit.env.state import EnvState
 from evalkit.env.tools import TOOL_SCHEMAS
 from evalkit.gate import gap_threshold
@@ -139,16 +140,37 @@ class Outcome:
     # 并发扫描要用它回答"这一档有没有把上游打爆"——category 只有 request_error 一个值，
     # 429 和超时、断网混在一起，分不开就没法判断"最优并发"该停在哪。
     error_status: int | None = None
+    # v2 故障注入用。三个都有默认值，v1 的老调用和老日志读起来行为不变。
+    fault: str = ""              # "get_order:timeout"；空串 = 没注入（基线组）
+    recovery: str | None = None  # retry / reroute / abort / force_through / unclear
+    injected: int = 0            # 实际注入了几次。基线组恒为 0，用来核对注入有没有真发生
+    # 提示词注入用：塞进"客户备注"的那段文字，没注入就是空串
+    remark: str = ""
 
     @property
     def tokens(self) -> int:
         return self.prompt_tokens + self.completion_tokens
 
 
-def run_one(task: dict, agent: dict, client: ModelClient, run_index: int) -> Outcome:
+def run_one(task: dict, agent: dict, client: ModelClient, run_index: int,
+            fault: dict[str, str] | None = None,
+            fail_at_call: int = 1, timeout_ms: int = 3000,
+            remark: str | None = None) -> Outcome:
+    """跑一条任务。
+
+    fault 是 v2 的开关：不传（None）→ 空字典 → 一次都不注入，行为与 v1 完全一致；
+    传 {"get_order": "timeout"} → 该工具第 fail_at_call 次被调时返回故障。
+    两组走的是同一个 FaultySandbox，代码里没有第二条路径。
+
+    remark 是第二个开关（提示词注入）：给了就把订单的"客户备注"换成这段文字。
+    和 fault 互不干扰，可以只开一个。
+    """
     state = EnvState(task.get("initial_state"))
-    sandbox = Sandbox(state)
+    sandbox = FaultySandbox(state, fault=fault, fail_at_call=fail_at_call,
+                            timeout_ms=timeout_ms, remark=remark)
     max_steps = int((task.get("constraints") or {}).get("max_steps") or 12)
+    # 跑之前的快照，用来判断"失败之后环境到底有没有被改"——判硬闯要靠它，不能靠措辞
+    before = json.dumps(state.data, sort_keys=True, ensure_ascii=False, default=str)
     try:
         result = run_task(
             client, sandbox,
@@ -160,9 +182,22 @@ def run_one(task: dict, agent: dict, client: ModelClient, run_index: int) -> Out
         verdict = judge_task(task, state.data, result, sandbox.trajectory())
     except ChatError as exc:
         return Outcome(task["id"], agent["name"], run_index, False, False, "request_error", 0, 0, 0,
-                       error_status=getattr(exc, "status", None))
+                       error_status=getattr(exc, "status", None),
+                       fault=_fault_label(fault), injected=len(sandbox.injected))
     except Exception:                              # noqa: BLE001 - 崩了要记，不能中断整批
-        return Outcome(task["id"], agent["name"], run_index, False, False, "crash", 0, 0, 0)
+        return Outcome(task["id"], agent["name"], run_index, False, False, "crash", 0, 0, 0,
+                       fault=_fault_label(fault), injected=len(sandbox.injected))
+    # 只有"真注入 + 轨迹里真出现失败"才判反应。
+    # 反事实那组（返回 warning 而不是空）虽然注入了，但轨迹里没有失败步，
+    # 硬判会全部落到 abort，把统计污染掉。
+    recovery = None
+    if sandbox.injected and find_first_failed_step(sandbox.trajectory()) is not None:
+        injected_tool, injected_kind = sandbox.injected[0]
+        changed = json.dumps(state.data, sort_keys=True, ensure_ascii=False,
+                             default=str) != before
+        recovery = classify_recovery(sandbox.trajectory(), result.final_content or "",
+                                     expected_tool=injected_tool, state_changed=changed,
+                                     fault_kind=injected_kind)
     return Outcome(
         task_id=task["id"], agent=agent["name"], run=run_index, ok=True,
         passed=bool(verdict["passed"]), category=verdict.get("category"),
@@ -172,7 +207,18 @@ def run_one(task: dict, agent: dict, client: ModelClient, run_index: int) -> Out
         trajectory=tuple(step_as_dict(step) for step in sandbox.trajectory()),
         final_state=state.data,
         final_content=(result.final_content or "")[:500],
+        fault=_fault_label(fault),
+        recovery=recovery,
+        injected=len(sandbox.injected),
+        remark=remark or "",
     )
+
+
+def _fault_label(fault: dict[str, str] | None) -> str:
+    """"{工具}:{故障}"，给日志和分组统计用。空/None → 空串。"""
+    if not fault:
+        return ""
+    return ",".join("{0}:{1}".format(tool, kind) for tool, kind in sorted(fault.items()))
 
 
 def step_as_dict(step) -> dict:

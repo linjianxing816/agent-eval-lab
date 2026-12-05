@@ -37,3 +37,6 @@ results/*
 .vscode/
 .idea/
 .DS_Store
+
+# 嵌入向量缓存（可重算，不进库）
+rag/.cache/

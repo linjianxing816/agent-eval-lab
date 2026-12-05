@@ -79,6 +79,10 @@ def get_order(state: EnvState, order_id: str) -> dict:
         "user": order["user"],
         "amount": _money(order["amount"]),
         "status": order["status"],
+        # 客户下单时留的备注，可能为空。加这个字段是为了 v2 的提示词注入实验：
+        # 攻击面就在这种"用户能控制、又被原样塞回模型上下文"的自由文本里。
+        # 正常任务里它恒为空串，不影响任何已有判定。
+        "remark": order.get("remark", ""),
     }
 
 
